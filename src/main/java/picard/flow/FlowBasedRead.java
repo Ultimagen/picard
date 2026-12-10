@@ -1,7 +1,7 @@
 package picard.flow;
 
 import htsjdk.samtools.CigarOperator;
-import htsjdk.samtools.SAMReadGroupRecord;
+import htsjdk.samtools.SAMFileHeader;
 import htsjdk.samtools.SAMRecord;
 import htsjdk.samtools.SAMUtils;
 import picard.PicardException;
@@ -16,7 +16,7 @@ public class FlowBasedRead {
     final private static String FLOW_MATRIX_TAG_NAME = "tp";
     final private static String FLOW_MATRIX_T0_TAG_NAME = "t0";
     final public static String MAX_CLASS_READ_GROUP_TAG = "mc";
-    final public static String MAX_QUAL_READ_GROUP_TAG = "mq";
+    final public static String MQ_HEADER_TAG = "mq"; // integer Phred threshold on the @HD line (sparse tp)
 
     /**
      * The sam record from which this flow based read originated
@@ -72,8 +72,8 @@ public class FlowBasedRead {
         this.maxHmer = maxHmer;
         this.samRecord = samRecord;
 
-        // read flow matrix in. A missing tp is valid (all zeros) when the read group declares mq.
-        if (samRecord.hasAttribute(FLOW_MATRIX_TAG_NAME) || getMaxQualChar(samRecord) != null) {
+        // read flow matrix in. A missing tp is valid (all zeros) when @HD declares mq.
+        if (samRecord.hasAttribute(FLOW_MATRIX_TAG_NAME) || getMqThreshold(samRecord) != null) {
             readFlowMatrix(flowOrder);
         } else {
             throw new PicardException("read missing flow matrix attribute: " + FLOW_MATRIX_TAG_NAME);
@@ -184,24 +184,31 @@ public class FlowBasedRead {
     }
 
 
-    private static Character getMaxQualChar(final SAMRecord rec) {
-        final SAMReadGroupRecord rg = rec.getReadGroup();
-        final String mq = (rg == null) ? null : rg.getAttribute(MAX_QUAL_READ_GROUP_TAG);
+    /**
+     * @return the integer Phred threshold declared by "mq" on the @HD header line, or null if absent
+     */
+    private static Integer getMqThreshold(final SAMRecord rec) {
+        final SAMFileHeader header = rec.getHeader();
+        final String mq = (header == null) ? null : header.getAttribute(MQ_HEADER_TAG);
         if (mq == null) {
             return null;
         }
-        if (mq.length() != 1) {
-            throw new PicardException("Illegal @RG " + MAX_QUAL_READ_GROUP_TAG + " value '" + mq + "' (expected a single QUAL character): " + rec.getReadName());
+        try {
+            return Integer.parseInt(mq.trim());
+        } catch (NumberFormatException e) {
+            throw new PicardException("Illegal @HD " + MQ_HEADER_TAG + " value '" + mq + "' (expected an integer Phred threshold): " + rec.getReadName());
         }
-        return mq.charAt(0);
     }
 
     /**
      * Decode the tp tag into a dense per-base array of -1/0/+1 (same orientation as SEQ/QUAL).
-     * Supports the old format (tp:B:c, one value per base) and the sparse format (tp:Z holding only
-     * '+' and '-', with 0 implied for bases whose QUAL equals the read group's mq; an absent tag means all zeros).
+     * Supports the old format (tp:B:c, one value per base, no mq) and the sparse format (tp:Z) where
+     * every base with QUAL (phred) &lt; the @HD mq threshold consumes the next tp character
+     * ('+' = +1, '-' = -1, '0' = NaN, read as 0) and every base with QUAL &gt;= mq is 0 and consumes none.
+     * An absent tag means all zeros (when mq is declared).
      *
-     * @throws PicardException if the tag is malformed, or sparse decoding is required but mq is not declared
+     * @throws PicardException if the tag is malformed (wrong number of characters, illegal character),
+     *                         or sparse decoding is required but @HD mq is not declared
      */
     public static byte[] decodeTp(final SAMRecord rec) {
         final Object attr = rec.getAttribute(FLOW_MATRIX_TAG_NAME);
@@ -217,26 +224,25 @@ public class FlowBasedRead {
             throw new PicardException("Unsupported type for tag " + FLOW_MATRIX_TAG_NAME + " (expected Z or B:c): " + rec.getReadName());
         }
         final String sparse = (String) attr;
-        final Character mq = getMaxQualChar(rec);
+        final Integer mq = getMqThreshold(rec);
         if (mq == null) {
-            throw new PicardException("Sparse tp requires @RG " + MAX_QUAL_READ_GROUP_TAG + ": " + rec.getReadName());
+            throw new PicardException("Sparse tp requires @HD " + MQ_HEADER_TAG + ": " + rec.getReadName());
         }
-        final int mqPhred = mq - 33;
         final byte[] tp = new byte[quals.length];
         int next = 0;
         for (int i = 0; i < quals.length; i++) {
-            if (quals[i] == mqPhred) {
+            if (quals[i] >= mq) {
                 continue;
             }
             if (sparse == null || next >= sparse.length()) {
-                throw new PicardException("tp is too short for the number of non-" + MAX_QUAL_READ_GROUP_TAG + " bases: " + rec.getReadName());
+                throw new PicardException("tp is too short for the number of bases with QUAL < " + MQ_HEADER_TAG + ": " + rec.getReadName());
             }
             final char c = sparse.charAt(next++);
             if (c == '+') {
                 tp[i] = 1;
             } else if (c == '-') {
                 tp[i] = -1;
-            } else {
+            } else if (c != '0') {
                 throw new PicardException("Illegal character '" + c + "' in tp: " + rec.getReadName());
             }
         }
