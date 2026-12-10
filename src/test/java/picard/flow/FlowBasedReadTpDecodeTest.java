@@ -1,0 +1,87 @@
+package picard.flow;
+
+import htsjdk.samtools.SAMFileHeader;
+import htsjdk.samtools.SAMReadGroupRecord;
+import htsjdk.samtools.SAMRecord;
+import org.testng.Assert;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+import picard.PicardException;
+
+public class FlowBasedReadTpDecodeTest {
+
+    // ticket example: QUAL DDDD:::*:D:D:: (D=35, :=25, *=9), @HD mq:35 (bases with QUAL < 35 consume a tp char)
+    private static final String SEQ = "CAGAGCCACCCACG";
+    private static final String QUAL = "DDDD:::*:D:D::";
+
+    private static SAMRecord makeRecord(final Integer mq, final String qual, final Object tp) {
+        final SAMFileHeader header = new SAMFileHeader();
+        final SAMReadGroupRecord rg = new SAMReadGroupRecord("rg1");
+        if (mq != null) {
+            header.setAttribute(FlowBasedRead.MQ_HEADER_TAG, mq.toString());
+        }
+        header.addReadGroup(rg);
+        final SAMRecord rec = new SAMRecord(header);
+        rec.setReadName("r1");
+        rec.setReadUnmappedFlag(true);
+        rec.setReadString(SEQ.substring(0, qual.length()));
+        rec.setBaseQualityString(qual);
+        rec.setAttribute("RG", "rg1");
+        if (tp != null) {
+            rec.setAttribute("tp", tp);
+        }
+        return rec;
+    }
+
+    @Test
+    public void testOldFormat() {
+        final byte[] dense = {0, 1, 1, 0, 1, -1, -1, 1, 1, -1, 1, 0, 1, 1};
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord(null, QUAL, dense)), dense);
+    }
+
+    @Test
+    public void testSparse() {
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord(35, QUAL, "+--+++++")),
+                new byte[]{0, 0, 0, 0, 1, -1, -1, 1, 1, 0, 1, 0, 1, 1});
+    }
+
+    @Test
+    public void testAbsentTagWithMq() {
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord(35, "DDDD", null)), new byte[4]);
+    }
+
+    @Test
+    public void testEmptyString() {
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord(35, "DDDD", "")), new byte[4]);
+    }
+
+    @Test
+    public void testZeroCharIsZero() {
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord(35, QUAL, "+--+0+++")),
+                new byte[]{0, 0, 0, 0, 1, -1, -1, 1, 0, 0, 1, 0, 1, 1});
+    }
+
+    @Test
+    public void testBoundary() {
+        // QUAL 30 (?) and 31 (@)... threshold: QUAL >= mq is zero, QUAL < mq consumes
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord(31, "?@?@", "+-")), new byte[]{1, 0, -1, 0});
+    }
+
+    @DataProvider
+    public Object[][] invalid() {
+        return new Object[][]{
+                {35, QUAL, "+--+++"},       // too short
+                {35, QUAL, "+--++++++"},    // leftover
+                {35, QUAL, "+--++x++"},     // bad char
+                {35, "DDDD", "+"},          // leftover on all-max read
+                {null, QUAL, "+--+++++"},    // no mq
+                {null, QUAL, null},          // no mq, no tp
+                {35, QUAL, new byte[3]},    // old format, length mismatch
+        };
+    }
+
+    @Test(dataProvider = "invalid", expectedExceptions = PicardException.class)
+    public void testInvalid(final Integer mq, final String qual, final Object tp) {
+        FlowBasedRead.decodeTp(makeRecord(mq, qual, tp));
+    }
+}
