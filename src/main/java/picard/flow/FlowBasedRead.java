@@ -195,10 +195,14 @@ public class FlowBasedRead {
         if (mq == null) {
             return null;
         }
-        if (mq.length() != 1 || mq.charAt(0) < '!' || mq.charAt(0) > '~') {
+        if (mq.length() != 1) {
             throw new PicardException("Illegal @HD " + MQ_HEADER_TAG + " value '" + mq + "' (expected exactly one Phred+33 character): " + rec.getReadName());
         }
-        return mq.charAt(0) - 33;
+        try {
+            return SAMUtils.fastqToPhred(mq.charAt(0));
+        } catch (final IllegalArgumentException e) {
+            throw new PicardException("Illegal @HD " + MQ_HEADER_TAG + " value '" + mq + "' (expected exactly one Phred+33 character): " + rec.getReadName(), e);
+        }
     }
 
     /**
@@ -230,12 +234,16 @@ public class FlowBasedRead {
             throw new PicardException("Sparse tp requires @HD " + MQ_HEADER_TAG + ": " + rec.getReadName());
         }
         final byte[] tp = new byte[quals.length];
+        if (sparse == null) {
+            // absent tag means all zeros, regardless of QUAL
+            return tp;
+        }
         int next = 0;
         for (int i = 0; i < quals.length; i++) {
             if (quals[i] >= mq) {
                 continue;
             }
-            if (sparse == null || next >= sparse.length()) {
+            if (next >= sparse.length()) {
                 throw new PicardException("tp is too short for the number of bases with QUAL < " + MQ_HEADER_TAG + ": " + rec.getReadName());
             }
             final char c = sparse.charAt(next++);
@@ -247,7 +255,7 @@ public class FlowBasedRead {
                 throw new PicardException("Illegal character '" + c + "' in tp: " + rec.getReadName());
             }
         }
-        if (sparse != null && next != sparse.length()) {
+        if (next != sparse.length()) {
             throw new PicardException("tp has leftover characters after decoding: " + rec.getReadName());
         }
         return tp;

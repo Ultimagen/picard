@@ -51,6 +51,13 @@ public class FlowBasedReadTpDecodeTest {
     }
 
     @Test
+    public void testAbsentTagWithBelowThresholdBases() {
+        // missing tp is all zeros regardless of QUAL: '?' (Q30) < mq '@' (Q31), and mixed qualities
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord("@", "????", null)), new byte[4]);
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord("@", "?@5D", null)), new byte[4]);
+    }
+
+    @Test
     public void testEmptyString() {
         Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord("D", "DDDD", "")), new byte[4]);
     }
