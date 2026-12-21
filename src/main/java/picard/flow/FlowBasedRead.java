@@ -1,6 +1,7 @@
 package picard.flow;
 
 import htsjdk.samtools.CigarOperator;
+import htsjdk.samtools.SAMException;
 import htsjdk.samtools.SAMFileHeader;
 import htsjdk.samtools.SAMRecord;
 import htsjdk.samtools.SAMUtils;
@@ -73,7 +74,9 @@ public class FlowBasedRead {
         this.samRecord = samRecord;
 
         // read flow matrix in. A missing tp is valid (all zeros) when @HD declares mq.
-        if (samRecord.hasAttribute(FLOW_MATRIX_TAG_NAME) || getMqThreshold(samRecord) != null) {
+        // getMqThreshold is evaluated first so a malformed mq is rejected even when tp is present
+        final Integer mqThreshold = getMqThreshold(samRecord);
+        if (mqThreshold != null || samRecord.hasAttribute(FLOW_MATRIX_TAG_NAME)) {
             readFlowMatrix(flowOrder);
         } else {
             throw new PicardException("read missing flow matrix attribute: " + FLOW_MATRIX_TAG_NAME);
@@ -218,8 +221,16 @@ public class FlowBasedRead {
     public static byte[] decodeTp(final SAMRecord rec) {
         final Object attr = rec.getAttribute(FLOW_MATRIX_TAG_NAME);
         final byte[] quals = rec.getBaseQualities();
+        // validate a declared mq up front, so a malformed mq is rejected for old-format tp too
+        final Integer mq = getMqThreshold(rec);
         if (attr instanceof byte[]) {
-            final byte[] tp = (byte[]) attr;
+            // rejects unsigned (tp:B:C) arrays, which htsjdk also represents as byte[]
+            final byte[] tp;
+            try {
+                tp = rec.getSignedByteArrayAttribute(FLOW_MATRIX_TAG_NAME);
+            } catch (final SAMException e) {
+                throw new PicardException("Unsupported type for tag " + FLOW_MATRIX_TAG_NAME + " (expected B:c, not B:C): " + rec.getReadName(), e);
+            }
             if (tp.length != quals.length) {
                 throw new PicardException("Illegal read len(tp)!=len(qual): " + rec.getReadName());
             }
@@ -229,7 +240,6 @@ public class FlowBasedRead {
             throw new PicardException("Unsupported type for tag " + FLOW_MATRIX_TAG_NAME + " (expected Z or B:c): " + rec.getReadName());
         }
         final String sparse = (String) attr;
-        final Integer mq = getMqThreshold(rec);
         if (mq == null) {
             throw new PicardException("Sparse tp requires @HD " + MQ_HEADER_TAG + ": " + rec.getReadName());
         }

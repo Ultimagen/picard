@@ -95,11 +95,26 @@ public class FlowBasedReadTpDecodeTest {
                 {"31", QUAL, "+--+++++"},   // integer mq is not one char
                 {"", QUAL, "+--+++++"},     // empty mq
                 {" ", QUAL, "+--+++++"},    // non-printable-range char
+                {"31", QUAL, new byte[14]},  // old format must still reject a malformed mq
         };
     }
 
     @Test(dataProvider = "invalid", expectedExceptions = PicardException.class)
     public void testInvalid(final String mq, final String qual, final Object tp) {
         FlowBasedRead.decodeTp(makeRecord(mq, qual, tp));
+    }
+
+    @Test(expectedExceptions = PicardException.class)
+    public void testUnsignedByteArrayRejected() {
+        // tp:B:C is also a byte[] in htsjdk, but 255 would silently read as -1
+        final SAMRecord rec = makeRecord("D", QUAL, null);
+        rec.setUnsignedArrayAttribute("tp", new byte[QUAL.length()]);
+        FlowBasedRead.decodeTp(rec);
+    }
+
+    @Test
+    public void testOldFormatWithValidMq() {
+        final byte[] dense = new byte[QUAL.length()];
+        Assert.assertEquals(FlowBasedRead.decodeTp(makeRecord("D", QUAL, dense)), dense);
     }
 }
