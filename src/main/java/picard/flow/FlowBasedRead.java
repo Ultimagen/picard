@@ -1,6 +1,8 @@
 package picard.flow;
 
 import htsjdk.samtools.CigarOperator;
+import htsjdk.samtools.SAMException;
+import htsjdk.samtools.SAMFileHeader;
 import htsjdk.samtools.SAMRecord;
 import htsjdk.samtools.SAMUtils;
 import picard.PicardException;
@@ -15,6 +17,7 @@ public class FlowBasedRead {
     final private static String FLOW_MATRIX_TAG_NAME = "tp";
     final private static String FLOW_MATRIX_T0_TAG_NAME = "t0";
     final public static String MAX_CLASS_READ_GROUP_TAG = "mc";
+    final public static String MQ_HEADER_TAG = "mq"; // Phred+33 character cutoff on the @HD line (sparse tp)
 
     /**
      * The sam record from which this flow based read originated
@@ -70,8 +73,10 @@ public class FlowBasedRead {
         this.maxHmer = maxHmer;
         this.samRecord = samRecord;
 
-        // read flow matrix in.
-        if (samRecord.hasAttribute(FLOW_MATRIX_TAG_NAME)) {
+        // read flow matrix in. A missing tp is valid (all zeros) when @HD declares mq.
+        // getMqThreshold is evaluated first so a malformed mq is rejected even when tp is present
+        final Integer mqThreshold = getMqThreshold(samRecord);
+        if (mqThreshold != null || samRecord.hasAttribute(FLOW_MATRIX_TAG_NAME)) {
             readFlowMatrix(flowOrder);
         } else {
             throw new PicardException("read missing flow matrix attribute: " + FLOW_MATRIX_TAG_NAME);
@@ -133,7 +138,7 @@ public class FlowBasedRead {
 
         // access qual, convert to flow representation
         final byte[] quals = samRecord.getBaseQualities();
-        final byte[] tp = samRecord.getSignedByteArrayAttribute(FLOW_MATRIX_TAG_NAME);
+        final byte[] tp = decodeTp(samRecord);
         boolean specialTreatmentForZeroCalls = false;
         final byte[] t0 = SAMUtils.fastqToPhred(samRecord.getStringAttribute(FLOW_MATRIX_T0_TAG_NAME));
         final double[] t0probs = new double[quals.length];
@@ -181,6 +186,90 @@ public class FlowBasedRead {
         applyFilteringFlowMatrix();
     }
 
+
+    /**
+     * @return the Phred quality cutoff declared by "mq" on the @HD header line (a single printable character,
+     * '!'..'~', holding the Phred+33 encoding of the cutoff, e.g. '@' = Q31), or null if absent
+     * @throws PicardException if the value is not exactly one printable character (e.g. "31")
+     */
+    private static Integer getMqThreshold(final SAMRecord rec) {
+        final SAMFileHeader header = rec.getHeader();
+        final String mq = (header == null) ? null : header.getAttribute(MQ_HEADER_TAG);
+        if (mq == null) {
+            return null;
+        }
+        if (mq.length() != 1) {
+            throw new PicardException("Illegal @HD " + MQ_HEADER_TAG + " value '" + mq + "' (expected exactly one Phred+33 character): " + rec.getReadName());
+        }
+        try {
+            return SAMUtils.fastqToPhred(mq.charAt(0));
+        } catch (final IllegalArgumentException e) {
+            throw new PicardException("Illegal @HD " + MQ_HEADER_TAG + " value '" + mq + "' (expected exactly one Phred+33 character): " + rec.getReadName(), e);
+        }
+    }
+
+    /**
+     * Decode the tp tag into a dense per-base array of -1/0/+1 (same orientation as SEQ/QUAL).
+     * Supports the old format (tp:B:c, one value per base, no mq) and the sparse format (tp:Z) where
+     * every base with QUAL (phred) &lt; the @HD mq cutoff (Phred+33 character) consumes the next tp character
+     * ('+' = +1, '-' = -1, '0' = NaN, read as 0) and every base with QUAL &gt;= mq is 0 and consumes none.
+     * An absent tag means all zeros (when mq is declared).
+     *
+     * @throws PicardException if the tag is malformed (wrong number of characters, illegal character),
+     *                         or sparse decoding is required but @HD mq is not declared
+     */
+    public static byte[] decodeTp(final SAMRecord rec) {
+        final Object attr = rec.getAttribute(FLOW_MATRIX_TAG_NAME);
+        final byte[] quals = rec.getBaseQualities();
+        // validate a declared mq up front, so a malformed mq is rejected for old-format tp too
+        final Integer mq = getMqThreshold(rec);
+        if (attr instanceof byte[]) {
+            // rejects unsigned (tp:B:C) arrays, which htsjdk also represents as byte[]
+            final byte[] tp;
+            try {
+                tp = rec.getSignedByteArrayAttribute(FLOW_MATRIX_TAG_NAME);
+            } catch (final SAMException e) {
+                throw new PicardException("Unsupported type for tag " + FLOW_MATRIX_TAG_NAME + " (expected B:c, not B:C): " + rec.getReadName(), e);
+            }
+            if (tp.length != quals.length) {
+                throw new PicardException("Illegal read len(tp)!=len(qual): " + rec.getReadName());
+            }
+            return tp;
+        }
+        if (attr != null && !(attr instanceof String)) {
+            throw new PicardException("Unsupported type for tag " + FLOW_MATRIX_TAG_NAME + " (expected Z or B:c): " + rec.getReadName());
+        }
+        final String sparse = (String) attr;
+        if (mq == null) {
+            throw new PicardException("Sparse tp requires @HD " + MQ_HEADER_TAG + ": " + rec.getReadName());
+        }
+        final byte[] tp = new byte[quals.length];
+        if (sparse == null) {
+            // absent tag means all zeros, regardless of QUAL
+            return tp;
+        }
+        int next = 0;
+        for (int i = 0; i < quals.length; i++) {
+            if (quals[i] >= mq) {
+                continue;
+            }
+            if (next >= sparse.length()) {
+                throw new PicardException("tp is too short for the number of bases with QUAL < " + MQ_HEADER_TAG + ": " + rec.getReadName());
+            }
+            final char c = sparse.charAt(next++);
+            if (c == '+') {
+                tp[i] = 1;
+            } else if (c == '-') {
+                tp[i] = -1;
+            } else if (c != '0') {
+                throw new PicardException("Illegal character '" + c + "' in tp: " + rec.getReadName());
+            }
+        }
+        if (next != sparse.length()) {
+            throw new PicardException("tp has leftover characters after decoding: " + rec.getReadName());
+        }
+        return tp;
+    }
 
     //convert qualities from the single hmer to a column in a flow matrix
     private void parseSingleHmer(final double[] probs, final byte[] tp, final int flowIdx,
